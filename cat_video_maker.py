@@ -25,6 +25,8 @@ import json
 import os
 import random
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -69,16 +71,47 @@ def duration(path):
 
 
 _audio_cache = {}
+_audio_lock = threading.Lock()
+_print_lock = threading.Lock()
 
 
 def has_audio(path):
-    if path not in _audio_cache:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a",
-             "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
-            capture_output=True, text=True).stdout.strip()
-        _audio_cache[path] = bool(out)
-    return _audio_cache[path]
+    with _audio_lock:
+        if path in _audio_cache:
+            return _audio_cache[path]
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a",
+         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True).stdout.strip()
+    val = bool(out)
+    with _audio_lock:
+        _audio_cache[path] = val
+    return val
+
+
+def _fmt_duration(seconds):
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def format_progress(label, done, total, start_time, detail=""):
+    """Format a single-line ASCII/Unicode progress bar suitable for CI logs."""
+    width = 25
+    ratio = done / total if total else 1.0
+    filled = int(round(width * ratio))
+    bar = "\u2588" * filled + "\u2591" * (width - filled)
+    pct = ratio * 100.0
+    elapsed = time.monotonic() - start_time
+    eta = (elapsed / done) * (total - done) if done > 0 else 0.0
+    msg = (f"[{label}] [{bar}] {pct:5.1f}% ({done}/{total}) "
+           f"| elapsed {_fmt_duration(elapsed)} | ETA {_fmt_duration(eta)}")
+    if detail:
+        msg += f" | {detail}"
+    return msg
 
 
 def describe(plan, name):
@@ -145,8 +178,11 @@ COVER = (f"fps={COMP_FRAMERATE},"
          f"crop={COMP_WIDTH}:{COMP_HEIGHT},setsar=1")
 
 
-def render(plan, out_path):
+def render(plan, out_path, ffmpeg_threads=None):
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if ffmpeg_threads:
+        cmd += ["-filter_threads", str(ffmpeg_threads),
+                "-filter_complex_threads", str(ffmpeg_threads)]
     segs = plan["segments"]
 
     for s in segs:
@@ -193,9 +229,11 @@ def render(plan, out_path):
             "-t", f"{plan['target']:.4f}", "-shortest",
             "-c:v", "libx264", "-preset", PRESET, "-crf", str(CRF),
             "-pix_fmt", "yuv420p", "-r", str(COMP_FRAMERATE),
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-            str(out_path)]
-    subprocess.run(cmd, check=True, timeout=300)
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    if ffmpeg_threads:
+        cmd += ["-threads", str(ffmpeg_threads)]
+    cmd.append(str(out_path))
+    subprocess.run(cmd, check=True, timeout=900)
 
 
 def next_number(out_dir):
@@ -230,15 +268,33 @@ def main():
         plan = plan_video(rng, audio, hooks, cats, eyes, sads)
         jobs.append((plan, out_dir / f"{start + k}.mp4"))
 
+    if CLIP_AUDIO:
+        for p in {s["path"] for plan, _ in jobs for s in plan["segments"]}:
+            has_audio(p)
+
+    # Cap per-process FFmpeg threads when running many parallel workers so CPU/RAM stay bounded
+    ffmpeg_threads = 1 if args.workers > 4 else None
+    total = len(jobs)
+    done_count = 0
+    render_start = time.monotonic()
+
+    print(format_progress("Render", 0, total, render_start, f"starting {args.workers} workers"),
+          flush=True)
+
     def run(job):
+        nonlocal done_count
         plan, path = job
-        print(describe(plan, path.name), flush=True)
-        render(plan, path)
-        print(f"done: {path}", flush=True)
+        render(plan, path, ffmpeg_threads=ffmpeg_threads)
+        with _print_lock:
+            done_count += 1
+            print(describe(plan, path.name), flush=True)
+            print(f"done: {path}", flush=True)
+            print(format_progress("Render", done_count, total, render_start, path.name),
+                  flush=True)
 
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         list(ex.map(run, jobs))
-    print(f"Created {len(jobs)} video(s) in {out_dir}/", flush=True)
+    print(f"Created {total} video(s) in {out_dir}/", flush=True)
 
 
 if __name__ == "__main__":
