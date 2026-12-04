@@ -35,6 +35,7 @@ jobs:
           SOURCE_FOLDER: CatVideoSources
           UPLOAD_TO: r2
           R2_DEST_FOLDER: new-to-monitize
+          R2_PUBLIC_URL: https://pub-738257d7040346709a59e9bfe650c89d.r2.dev
           GDRIVE_TOKEN: ${{ secrets.GDRIVE_TOKEN }}
           COUNT: ${{ inputs.count }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

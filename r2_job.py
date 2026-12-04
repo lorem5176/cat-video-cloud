@@ -25,8 +25,10 @@ Environment variables:
     R2_SECRET_ACCESS_KEY                          (needed if R2 is used)
     R2_BUCKET                                     (optional; defaults to R2_DEST_FOLDER)
     R2_DEST_FOLDER                                (default "new-to-monitize")
+    R2_PUBLIC_URL                                 (public base URL for CSV links)
 """
 import argparse
+import csv
 import os
 import re
 import shutil
@@ -36,6 +38,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 from cat_video_maker import format_progress
 
@@ -230,6 +233,39 @@ def upload_to_r2(workers=20):
     with ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(upload_one, uploads))
     print(f"Uploaded {total} video(s) across {len(leaf_folders)} R2 folder(s).", flush=True)
+    upload_links_csv(bucket, base_prefix, summary)
+
+
+def upload_links_csv(bucket, base_prefix, summary):
+    """Generate and upload a CSV of public video URLs grouped by folder."""
+    public_base = os.environ.get(
+        "R2_PUBLIC_URL", "https://pub-738257d7040346709a59e9bfe650c89d.r2.dev"
+    ).rstrip("/")
+    csv_name = os.environ.get("R2_CSV_NAME") or f"videos_{time.strftime('%Y%m%d-%H%M%S')}.csv"
+    csv_path = Path("Compo") / csv_name
+
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["Link", "Folder"])
+        wrote_group = False
+        for folder, chunk in summary:
+            if not chunk:
+                continue
+            if wrote_group:
+                writer.writerow([])
+            for f in chunk:
+                key = f"{base_prefix}{folder}/{f.name}"
+                url = f"{public_base}/{quote(key, safe='/')}"
+                writer.writerow([url, folder])
+            wrote_group = True
+
+    csv_key = f"{base_prefix}{csv_name}"
+    r2().upload_file(
+        str(csv_path), bucket, csv_key,
+        ExtraArgs={"ContentType": "text/csv; charset=utf-8"},
+    )
+    csv_url = f"{public_base}/{quote(csv_key, safe='/')}"
+    print(f"Uploaded CSV manifest to R2: {csv_key} ({csv_url})", flush=True)
 
 
 # ------------------------------------------------------- Google Drive ----
