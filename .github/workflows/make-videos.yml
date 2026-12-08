@@ -9,9 +9,42 @@ on:
         default: "10"
 
 jobs:
-  make:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    outputs:
+      matrix: ${{ steps.build-plan.outputs.matrix }}
+      destination: ${{ steps.build-plan.outputs.destination }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install boto3
+        run: pip install -r requirements.txt
+
+      - name: Plan 20-worker distribution
+        id: build-plan
+        env:
+          PYTHONUNBUFFERED: "1"
+          COUNT: ${{ inputs.count }}
+          R2_DEST_FOLDER: new-to-monitize
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python r2_job.py --plan-github --count "$COUNT" --max-github-workers 20
+
+  worker:
+    needs: plan
+    name: Worker ${{ matrix.worker }} (#${{ matrix.start }}-${{ matrix.end }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,18 +61,52 @@ jobs:
       - name: Install rclone (for Google Drive source download)
         run: curl -fsSL https://rclone.org/install.sh | sudo bash
 
-      - name: Render videos and upload
+      - name: Render and upload worker slice
         env:
           PYTHONUNBUFFERED: "1"
           SOURCE_FROM: gdrive
           SOURCE_FOLDER: CatVideoSources
           UPLOAD_TO: r2
           R2_DEST_FOLDER: new-to-monitize
-          R2_PUBLIC_URL: https://pub-738257d7040346709a59e9bfe650c89d.r2.dev
+          R2_PLAN_JSON: ${{ needs.plan.outputs.destination }}
           GDRIVE_TOKEN: ${{ secrets.GDRIVE_TOKEN }}
-          COUNT: ${{ inputs.count }}
+          START_NUM: ${{ matrix.start }}
+          WORKER_COUNT: ${{ matrix.count }}
+          TOTAL_COUNT: ${{ inputs.count }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
-        run: python r2_job.py --count "$COUNT" --workers 20
+        run: >
+          python r2_job.py
+          --start-num "$START_NUM"
+          --count "$WORKER_COUNT"
+          --total-count "$TOTAL_COUNT"
+          --workers 20
+          --render-workers 4
+
+  finalize:
+    needs: [plan, worker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install boto3
+        run: pip install -r requirements.txt
+
+      - name: Verify uploads and create R2 CSV manifest
+        env:
+          PYTHONUNBUFFERED: "1"
+          COUNT: ${{ inputs.count }}
+          R2_DEST_FOLDER: new-to-monitize
+          R2_PLAN_JSON: ${{ needs.plan.outputs.destination }}
+          R2_PUBLIC_URL: https://pub-738257d7040346709a59e9bfe650c89d.r2.dev
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python r2_job.py --finalize-csv --count "$COUNT"

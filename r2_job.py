@@ -29,6 +29,7 @@ Environment variables:
 """
 import argparse
 import csv
+import json
 import os
 import re
 import shutil
@@ -154,9 +155,28 @@ def find_r2_leaf_folders(bucket, base_prefix):
     return sorted(leaf_folders, key=natural_key)
 
 
-def build_distribution_plan(files, leaf_folders, base_prefix):
-    """Assign sorted video files equally across sorted leaf folders in contiguous blocks."""
-    total_files = len(files)
+def load_r2_plan():
+    """Load cached R2 destination/folders from R2_PLAN_JSON, or query R2 directly."""
+    raw = os.environ.get("R2_PLAN_JSON", "").strip()
+    if raw:
+        data = json.loads(raw)
+        return data["bucket"], data["base_prefix"], data["leaf_folders"]
+
+    bucket, base_prefix = resolve_r2_destination()
+    leaf_folders = find_r2_leaf_folders(bucket, base_prefix)
+    if not leaf_folders:
+        location = f"{bucket}/{base_prefix}" if base_prefix else bucket
+        sys.exit(f"No destination subfolders found in R2 at '{location}'")
+    return bucket, base_prefix, leaf_folders
+
+
+def _item_name(item):
+    return item.name if isinstance(item, Path) else str(item)
+
+
+def build_distribution_plan(items, leaf_folders, base_prefix):
+    """Assign sorted video items equally across sorted leaf folders in contiguous blocks."""
+    total_files = len(items)
     num_folders = len(leaf_folders)
     base, rem = divmod(total_files, num_folders)
 
@@ -165,12 +185,73 @@ def build_distribution_plan(files, leaf_folders, base_prefix):
     idx = 0
     for i, folder in enumerate(leaf_folders):
         count = base + (1 if i < rem else 0)
-        chunk = files[idx:idx + count]
+        chunk = items[idx:idx + count]
         idx += count
         summary.append((folder, chunk))
-        for f in chunk:
-            uploads.append((f, f"{base_prefix}{folder}/{f.name}"))
+        for item in chunk:
+            uploads.append((item, f"{base_prefix}{folder}/{_item_name(item)}"))
     return uploads, summary
+
+
+def print_distribution_summary(bucket, base_prefix, leaf_folders, summary):
+    location = f"{bucket}/{base_prefix}" if base_prefix else f"{bucket}/"
+    print(f"Found {len(leaf_folders)} destination leaf folder(s) in R2 '{location}':", flush=True)
+    for folder, chunk in summary:
+        if chunk:
+            print(
+                f"  {folder}/ <- {len(chunk)} video(s): "
+                f"{_item_name(chunk[0])} .. {_item_name(chunk[-1])}",
+                flush=True,
+            )
+        else:
+            print(f"  {folder}/ <- 0 video(s)", flush=True)
+
+
+def plan_github(total_count, max_github_workers):
+    """Compute matrix slices for up to max_github_workers parallel GitHub Actions jobs."""
+    if total_count < 1:
+        sys.exit("COUNT must be at least 1")
+    if max_github_workers < 1:
+        sys.exit("max-github-workers must be at least 1")
+
+    bucket, base_prefix, leaf_folders = load_r2_plan()
+    all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
+    _, summary = build_distribution_plan(all_names, leaf_folders, base_prefix)
+    print_distribution_summary(bucket, base_prefix, leaf_folders, summary)
+
+    num_workers = min(max_github_workers, total_count)
+    base, rem = divmod(total_count, num_workers)
+    include = []
+    cur = 1
+    for w in range(num_workers):
+        w_count = base + (1 if w < rem else 0)
+        end = cur + w_count - 1
+        include.append({
+            "worker": w + 1,
+            "start": cur,
+            "count": w_count,
+            "end": end,
+        })
+        cur = end + 1
+
+    print(f"Planned {num_workers} parallel GitHub worker(s) for {total_count} video(s):", flush=True)
+    for entry in include:
+        print(
+            f"  Worker {entry['worker']:>2}: {entry['start']}.mp4 .. {entry['end']}.mp4 "
+            f"({entry['count']} video(s))",
+            flush=True,
+        )
+
+    matrix_json = json.dumps({"include": include}, separators=(",", ":"))
+    dest_json = json.dumps(
+        {"bucket": bucket, "base_prefix": base_prefix, "leaf_folders": leaf_folders},
+        separators=(",", ":"),
+    )
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            fh.write(f"matrix={matrix_json}\n")
+            fh.write(f"destination={dest_json}\n")
 
 
 def r2_download_prefix(prefix, workers=20):
@@ -194,26 +275,25 @@ def r2_download_prefix(prefix, workers=20):
     return len(keys)
 
 
-def upload_to_r2(workers=20):
-    files = sorted(Path("Compo").glob("*.mp4"), key=lambda p: natural_key(p.name))
-    if not files:
+def upload_to_r2(workers=20, total_count=None, write_csv=True):
+    local_files = sorted(Path("Compo").glob("*.mp4"), key=lambda p: natural_key(p.name))
+    if not local_files:
         sys.exit("No rendered .mp4 files found in Compo/")
 
-    bucket, base_prefix = resolve_r2_destination()
-    leaf_folders = find_r2_leaf_folders(bucket, base_prefix)
-    if not leaf_folders:
-        location = f"{bucket}/{base_prefix}" if base_prefix else bucket
-        sys.exit(f"No destination subfolders found in R2 at '{location}'")
-
-    uploads, summary = build_distribution_plan(files, leaf_folders, base_prefix)
-    location = f"{bucket}/{base_prefix}" if base_prefix else f"{bucket}/"
-    print(f"Found {len(leaf_folders)} destination leaf folder(s) in R2 '{location}':", flush=True)
-    for folder, chunk in summary:
-        if chunk:
-            print(f"  {folder}/ <- {len(chunk)} video(s): {chunk[0].name} .. {chunk[-1].name}",
-                  flush=True)
-        else:
-            print(f"  {folder}/ <- 0 video(s)", flush=True)
+    bucket, base_prefix, leaf_folders = load_r2_plan()
+    if total_count is not None:
+        all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
+        all_uploads, summary = build_distribution_plan(all_names, leaf_folders, base_prefix)
+        local_by_name = {p.name: p for p in local_files}
+        uploads = [(local_by_name[name], key) for name, key in all_uploads if name in local_by_name]
+        if len(uploads) != len(local_files):
+            sys.exit(
+                f"Rendered files ({len(local_files)}) do not match global distribution plan "
+                f"(matched {len(uploads)})."
+            )
+    else:
+        uploads, summary = build_distribution_plan(local_files, leaf_folders, base_prefix)
+        print_distribution_summary(bucket, base_prefix, leaf_folders, summary)
 
     total = len(uploads)
     done_count = 0
@@ -232,7 +312,32 @@ def upload_to_r2(workers=20):
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(upload_one, uploads))
-    print(f"Uploaded {total} video(s) across {len(leaf_folders)} R2 folder(s).", flush=True)
+    print(f"Uploaded {total} video(s) across R2.", flush=True)
+    if write_csv:
+        upload_links_csv(bucket, base_prefix, summary)
+
+
+def finalize_csv(total_count):
+    """Verify all expected videos are in R2, then generate and upload the CSV manifest."""
+    if total_count < 1:
+        sys.exit("COUNT must be at least 1")
+
+    bucket, base_prefix, leaf_folders = load_r2_plan()
+    all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
+    expected_uploads, summary = build_distribution_plan(all_names, leaf_folders, base_prefix)
+    expected_keys = {key for _, key in expected_uploads}
+
+    existing_keys = set()
+    for page in r2().get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=base_prefix):
+        for obj in page.get("Contents", []):
+            existing_keys.add(obj["Key"])
+
+    missing = sorted(expected_keys - existing_keys, key=natural_key)
+    if missing:
+        sample = ", ".join(missing[:10])
+        sys.exit(f"Missing {len(missing)} uploaded video(s) in R2 before CSV generation: {sample}")
+
+    print_distribution_summary(bucket, base_prefix, leaf_folders, summary)
     upload_links_csv(bucket, base_prefix, summary)
 
 
@@ -243,6 +348,7 @@ def upload_links_csv(bucket, base_prefix, summary):
     ).rstrip("/")
     csv_name = os.environ.get("R2_CSV_NAME") or f"videos_{time.strftime('%Y%m%d-%H%M%S')}.csv"
     csv_path = Path("Compo") / csv_name
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
 
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
@@ -253,8 +359,8 @@ def upload_links_csv(bucket, base_prefix, summary):
                 continue
             if wrote_group:
                 writer.writerow([])
-            for f in chunk:
-                key = f"{base_prefix}{folder}/{f.name}"
+            for item in chunk:
+                key = f"{base_prefix}{folder}/{_item_name(item)}"
                 url = f"{public_base}/{quote(key, safe='/')}"
                 writer.writerow([url, folder])
             wrote_group = True
@@ -284,9 +390,14 @@ def rclone_env():
 def gdrive_download_prefix(prefix):
     root = os.environ.get("SOURCE_FOLDER", "CatVideoSources").strip("/")
     Path(prefix).mkdir(parents=True, exist_ok=True)
-    subprocess.run(["rclone", "copy", f"gdrive:{root}/{prefix}", prefix,
-                    "--drive-skip-gdocs", "--transfers", "4", "-v"],
-                   check=True, env=rclone_env(), stdin=subprocess.DEVNULL)
+    subprocess.run([
+        "rclone", "copy", f"gdrive:{root}/{prefix}", prefix,
+        "--drive-skip-gdocs",
+        "--transfers", "2",
+        "--retries", "10",
+        "--low-level-retries", "20",
+        "-v",
+    ], check=True, env=rclone_env(), stdin=subprocess.DEVNULL)
     n = sum(1 for p in Path(prefix).iterdir() if p.is_file())
     print(f"downloaded {n} file(s) from Drive:{root}/{prefix}", flush=True)
     return n
@@ -313,8 +424,21 @@ def upload_to_gdrive(stamp):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--count", type=int, default=1)
+    ap.add_argument("--start-num", type=int, default=None)
+    ap.add_argument("--total-count", type=int, default=None)
     ap.add_argument("--workers", type=int, default=20)
+    ap.add_argument("--render-workers", type=int, default=None)
+    ap.add_argument("--plan-github", action="store_true")
+    ap.add_argument("--max-github-workers", type=int, default=20)
+    ap.add_argument("--finalize-csv", action="store_true")
     args = ap.parse_args()
+
+    if args.plan_github:
+        plan_github(args.count, args.max_github_workers)
+        return
+    if args.finalize_csv:
+        finalize_csv(args.total_count or args.count)
+        return
 
     source = os.environ.get("SOURCE_FROM", "r2").lower()
     target = os.environ.get("UPLOAD_TO", "r2").lower()
@@ -331,15 +455,28 @@ def main():
         if fetch(p) == 0:
             sys.exit(f"No files found for '{p}' in {source}")
 
-    print(f"Starting rendering for {args.count} videos ({args.workers} workers)...", flush=True)
-    subprocess.run([sys.executable, "-u", "cat_video_maker.py",
-                    "--count", str(args.count),
-                    "--workers", str(args.workers),
-                    "--out", "Compo"], check=True)
+    render_workers = args.render_workers or args.workers
+    render_cmd = [
+        sys.executable, "-u", "cat_video_maker.py",
+        "--count", str(args.count),
+        "--workers", str(render_workers),
+        "--out", "Compo",
+    ]
+    if args.start_num is not None:
+        render_cmd += ["--start-num", str(args.start_num)]
+
+    print(f"Starting rendering for {args.count} videos ({render_workers} render workers)...",
+          flush=True)
+    subprocess.run(render_cmd, check=True)
 
     print("All videos rendered successfully. Starting upload...", flush=True)
     if target in ("r2", "both"):
-        upload_to_r2(workers=args.workers)
+        is_distributed = args.total_count is not None
+        upload_to_r2(
+            workers=args.workers,
+            total_count=args.total_count,
+            write_csv=not is_distributed,
+        )
     if target in ("gdrive", "both"):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         upload_to_gdrive(stamp)

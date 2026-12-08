@@ -246,6 +246,7 @@ def main():
     ap.add_argument("--root", default=".", help="folder containing Audio/ and Assets/")
     ap.add_argument("--out", default="Compo", help="output folder")
     ap.add_argument("--count", type=int, default=1, help="how many videos to make")
+    ap.add_argument("--start-num", type=int, default=None, help="starting output video number")
     ap.add_argument("--workers", type=int, default=1, help="videos rendered in parallel")
     ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args()
@@ -262,7 +263,7 @@ def main():
     rng = random.Random(args.seed)
 
     # Plan everything up front (cheap), then render in parallel (heavy)
-    start = next_number(out_dir)
+    start = args.start_num if args.start_num is not None else next_number(out_dir)
     jobs = []
     for k in range(args.count):
         plan = plan_video(rng, audio, hooks, cats, eyes, sads)
