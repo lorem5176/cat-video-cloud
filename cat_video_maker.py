@@ -73,6 +73,7 @@ def duration(path):
 _audio_cache = {}
 _audio_lock = threading.Lock()
 _print_lock = threading.Lock()
+_rng_lock = threading.Lock()
 
 
 def has_audio(path):
@@ -164,9 +165,9 @@ def plan_video(rng, audio_files, hooks, cats, eyes, sads):
     for s in rng.sample(pool, n):
         s["mirror"] = True
 
-    # Thumbnail: one random frame from a random Cats clip
+    # Thumbnail: one random frame from a random Cats clip (stay clear of EOF)
     thumb_clip = rng.choice(cats)
-    max_t = max(duration(thumb_clip) - 1 / COMP_FRAMERATE, 0)
+    max_t = max(duration(thumb_clip) - 0.5, 0)
     thumb_time = rng.random() * max_t
 
     return dict(audio=audio, target=target, segments=segments,
@@ -189,7 +190,8 @@ def render(plan, out_path, ffmpeg_threads=None):
         cmd += ["-ss", f"{s['start']:.4f}", "-t", f"{s['length']:.4f}",
                 "-i", str(s["path"])]
     n = len(segs)
-    cmd += ["-ss", f"{plan['thumb_time']:.4f}", "-i", str(plan["thumb_clip"])]
+    cmd += ["-ss", f"{plan['thumb_time']:.4f}", "-t", "1.0",
+            "-i", str(plan["thumb_clip"])]
     cmd += ["-i", str(plan["audio"])]
     thumb_idx, audio_idx = n, n + 1
 
@@ -222,18 +224,21 @@ def render(plan, out_path, ffmpeg_threads=None):
         audio_map = f"{audio_idx}:a"
 
     parts.append(f"[{thumb_idx}:v]{COVER},trim=end_frame=1,setpts=PTS-STARTPTS[thumb]")
-    parts.append(f"[base][thumb]overlay=enable='lt(t,{0.5 / COMP_FRAMERATE:.5f})'[vout]")
+    parts.append(
+        f"[base][thumb]overlay=enable='lt(t,{0.5 / COMP_FRAMERATE:.5f})':eof_action=pass[vout]"
+    )
 
     cmd += ["-filter_complex", ";".join(parts),
             "-map", "[vout]", "-map", audio_map,
             "-t", f"{plan['target']:.4f}", "-shortest",
+            "-max_muxing_queue_size", "1024",
             "-c:v", "libx264", "-preset", PRESET, "-crf", str(CRF),
             "-pix_fmt", "yuv420p", "-r", str(COMP_FRAMERATE),
             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
     if ffmpeg_threads:
         cmd += ["-threads", str(ffmpeg_threads)]
     cmd.append(str(out_path))
-    subprocess.run(cmd, check=True, timeout=900)
+    subprocess.run(cmd, check=True, timeout=240)
 
 
 def next_number(out_dir):
@@ -247,6 +252,7 @@ def main():
     ap.add_argument("--out", default="Compo", help="output folder")
     ap.add_argument("--count", type=int, default=1, help="how many videos to make")
     ap.add_argument("--start-num", type=int, default=None, help="starting output video number")
+    ap.add_argument("--nums-file", default=None, help="JSON file of exact video numbers to render")
     ap.add_argument("--workers", type=int, default=1, help="videos rendered in parallel")
     ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args()
@@ -263,11 +269,16 @@ def main():
     rng = random.Random(args.seed)
 
     # Plan everything up front (cheap), then render in parallel (heavy)
-    start = args.start_num if args.start_num is not None else next_number(out_dir)
+    if args.nums_file:
+        nums = json.loads(Path(args.nums_file).read_text(encoding="utf-8"))
+    else:
+        start = args.start_num if args.start_num is not None else next_number(out_dir)
+        nums = [start + k for k in range(args.count)]
+
     jobs = []
-    for k in range(args.count):
+    for num in nums:
         plan = plan_video(rng, audio, hooks, cats, eyes, sads)
-        jobs.append((plan, out_dir / f"{start + k}.mp4"))
+        jobs.append((plan, out_dir / f"{num}.mp4"))
 
     if CLIP_AUDIO:
         for p in {s["path"] for plan, _ in jobs for s in plan["segments"]}:
@@ -277,6 +288,7 @@ def main():
     ffmpeg_threads = 1 if args.workers > 4 else None
     total = len(jobs)
     done_count = 0
+    failures = []
     render_start = time.monotonic()
 
     print(format_progress("Render", 0, total, render_start, f"starting {args.workers} workers"),
@@ -284,18 +296,45 @@ def main():
 
     def run(job):
         nonlocal done_count
-        plan, path = job
-        render(plan, path, ffmpeg_threads=ffmpeg_threads)
+        current_plan, path = job
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                render(current_plan, path, ffmpeg_threads=ffmpeg_threads)
+                break
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+                path.unlink(missing_ok=True)
+                if attempt == max_attempts:
+                    with _print_lock:
+                        failures.append((path.name, str(exc)))
+                        print(f"FAILED {path.name} after {max_attempts} attempts: {exc}",
+                              flush=True)
+                    return
+                with _print_lock:
+                    print(
+                        f"Retrying {path.name} ({attempt}/{max_attempts - 1}) with fresh clips "
+                        f"after error: {type(exc).__name__}",
+                        flush=True,
+                    )
+                with _rng_lock:
+                    current_plan = plan_video(rng, audio, hooks, cats, eyes, sads)
+                if CLIP_AUDIO:
+                    for s in current_plan["segments"]:
+                        has_audio(s["path"])
+
         with _print_lock:
             done_count += 1
-            print(describe(plan, path.name), flush=True)
+            print(describe(current_plan, path.name), flush=True)
             print(f"done: {path}", flush=True)
             print(format_progress("Render", done_count, total, render_start, path.name),
                   flush=True)
 
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         list(ex.map(run, jobs))
-    print(f"Created {total} video(s) in {out_dir}/", flush=True)
+    print(f"Created {done_count}/{total} video(s) in {out_dir}/", flush=True)
+    if failures:
+        failed_names = ", ".join(name for name, _ in failures)
+        raise SystemExit(f"Failed to render {len(failures)} video(s): {failed_names}")
 
 
 if __name__ == "__main__":

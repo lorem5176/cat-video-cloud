@@ -87,7 +87,9 @@ jobs:
 
   finalize:
     needs: [plan, worker]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -97,6 +99,48 @@ jobs:
 
       - name: Install boto3
         run: pip install -r requirements.txt
+
+      - name: Check for missing videos from failed workers
+        id: check
+        env:
+          PYTHONUNBUFFERED: "1"
+          COUNT: ${{ inputs.count }}
+          R2_DEST_FOLDER: new-to-monitize
+          R2_PLAN_JSON: ${{ needs.plan.outputs.destination }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python r2_job.py --check-missing --count "$COUNT" --missing-file missing_nums.json
+
+      - name: Install ffmpeg and rclone for recovery
+        if: steps.check.outputs.has_missing == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Recover missing videos and upload to R2
+        if: steps.check.outputs.has_missing == 'true'
+        env:
+          PYTHONUNBUFFERED: "1"
+          SOURCE_FROM: gdrive
+          SOURCE_FOLDER: CatVideoSources
+          UPLOAD_TO: r2
+          R2_DEST_FOLDER: new-to-monitize
+          R2_PLAN_JSON: ${{ needs.plan.outputs.destination }}
+          GDRIVE_TOKEN: ${{ secrets.GDRIVE_TOKEN }}
+          COUNT: ${{ inputs.count }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: >
+          python r2_job.py
+          --nums-file missing_nums.json
+          --total-count "$COUNT"
+          --workers 20
+          --render-workers 4
 
       - name: Verify uploads and create R2 CSV manifest
         env:

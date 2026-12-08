@@ -317,6 +317,45 @@ def upload_to_r2(workers=20, total_count=None, write_csv=True):
         upload_links_csv(bucket, base_prefix, summary)
 
 
+def _list_existing_keys(bucket, base_prefix):
+    existing = set()
+    for page in r2().get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=base_prefix):
+        for obj in page.get("Contents", []):
+            existing.add(obj["Key"])
+    return existing
+
+
+def check_missing(total_count, missing_file):
+    """Find any missing video numbers from 1..total_count in R2 and write them to missing_file."""
+    if total_count < 1:
+        sys.exit("COUNT must be at least 1")
+
+    bucket, base_prefix, leaf_folders = load_r2_plan()
+    all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
+    expected_uploads, _ = build_distribution_plan(all_names, leaf_folders, base_prefix)
+    existing_keys = _list_existing_keys(bucket, base_prefix)
+
+    missing_nums = [
+        idx for idx, (_, key) in enumerate(expected_uploads, start=1)
+        if key not in existing_keys
+    ]
+    Path(missing_file).write_text(json.dumps(missing_nums), encoding="utf-8")
+
+    has_missing = "true" if missing_nums else "false"
+    print(f"R2 check: {total_count - len(missing_nums)}/{total_count} video(s) present, "
+          f"{len(missing_nums)} missing.", flush=True)
+    if missing_nums:
+        sample = ", ".join(f"{n}.mp4" for n in missing_nums[:20])
+        suffix = "..." if len(missing_nums) > 20 else ""
+        print(f"Missing video(s) to recover: {sample}{suffix}", flush=True)
+
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            fh.write(f"has_missing={has_missing}\n")
+            fh.write(f"missing_count={len(missing_nums)}\n")
+
+
 def finalize_csv(total_count):
     """Verify all expected videos are in R2, then generate and upload the CSV manifest."""
     if total_count < 1:
@@ -326,11 +365,7 @@ def finalize_csv(total_count):
     all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
     expected_uploads, summary = build_distribution_plan(all_names, leaf_folders, base_prefix)
     expected_keys = {key for _, key in expected_uploads}
-
-    existing_keys = set()
-    for page in r2().get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=base_prefix):
-        for obj in page.get("Contents", []):
-            existing_keys.add(obj["Key"])
+    existing_keys = _list_existing_keys(bucket, base_prefix)
 
     missing = sorted(expected_keys - existing_keys, key=natural_key)
     if missing:
@@ -426,19 +461,33 @@ def main():
     ap.add_argument("--count", type=int, default=1)
     ap.add_argument("--start-num", type=int, default=None)
     ap.add_argument("--total-count", type=int, default=None)
+    ap.add_argument("--nums-file", default=None)
     ap.add_argument("--workers", type=int, default=20)
     ap.add_argument("--render-workers", type=int, default=None)
     ap.add_argument("--plan-github", action="store_true")
     ap.add_argument("--max-github-workers", type=int, default=20)
+    ap.add_argument("--check-missing", action="store_true")
+    ap.add_argument("--missing-file", default="missing_nums.json")
     ap.add_argument("--finalize-csv", action="store_true")
     args = ap.parse_args()
 
     if args.plan_github:
         plan_github(args.count, args.max_github_workers)
         return
+    if args.check_missing:
+        check_missing(args.total_count or args.count, args.missing_file)
+        return
     if args.finalize_csv:
         finalize_csv(args.total_count or args.count)
         return
+
+    render_count = args.count
+    if args.nums_file:
+        nums = json.loads(Path(args.nums_file).read_text(encoding="utf-8"))
+        if not nums:
+            print("No missing videos to render.", flush=True)
+            return
+        render_count = len(nums)
 
     source = os.environ.get("SOURCE_FROM", "r2").lower()
     target = os.environ.get("UPLOAD_TO", "r2").lower()
@@ -458,28 +507,40 @@ def main():
     render_workers = args.render_workers or args.workers
     render_cmd = [
         sys.executable, "-u", "cat_video_maker.py",
-        "--count", str(args.count),
         "--workers", str(render_workers),
         "--out", "Compo",
     ]
-    if args.start_num is not None:
-        render_cmd += ["--start-num", str(args.start_num)]
+    if args.nums_file:
+        render_cmd += ["--nums-file", args.nums_file]
+    else:
+        render_cmd += ["--count", str(args.count)]
+        if args.start_num is not None:
+            render_cmd += ["--start-num", str(args.start_num)]
 
-    print(f"Starting rendering for {args.count} videos ({render_workers} render workers)...",
+    print(f"Starting rendering for {render_count} videos ({render_workers} render workers)...",
           flush=True)
-    subprocess.run(render_cmd, check=True)
+    res = subprocess.run(render_cmd, check=False)
 
-    print("All videos rendered successfully. Starting upload...", flush=True)
-    if target in ("r2", "both"):
-        is_distributed = args.total_count is not None
-        upload_to_r2(
-            workers=args.workers,
-            total_count=args.total_count,
-            write_csv=not is_distributed,
-        )
-    if target in ("gdrive", "both"):
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        upload_to_gdrive(stamp)
+    rendered_any = any(Path("Compo").glob("*.mp4"))
+    if rendered_any:
+        if res.returncode == 0:
+            print("All videos rendered successfully. Starting upload...", flush=True)
+        else:
+            print("Some renders failed; uploading completed videos before reporting failure...",
+                  flush=True)
+        if target in ("r2", "both"):
+            is_distributed = args.total_count is not None
+            upload_to_r2(
+                workers=args.workers,
+                total_count=args.total_count,
+                write_csv=(not is_distributed) and (res.returncode == 0),
+            )
+        if target in ("gdrive", "both"):
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            upload_to_gdrive(stamp)
+
+    if res.returncode != 0:
+        sys.exit(res.returncode)
     print(f"Job completed successfully at {time.strftime('%Y-%m-%d %H:%M:%S')}!", flush=True)
 
 
