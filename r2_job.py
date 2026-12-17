@@ -125,8 +125,14 @@ def resolve_r2_destination():
     return bucket, _detect_prefix_in_bucket(bucket, dest_folder)
 
 
-def find_r2_leaf_folders(bucket, base_prefix):
+def find_r2_leaf_folders(bucket, base_prefix, exclude_folders=None):
     """Return natural-sorted relative paths of all deepest (leaf) folders."""
+    if exclude_folders is None:
+        raw_excl = os.environ.get("R2_EXCLUDE_FOLDERS", "Extra")
+        exclude_folders = {x.strip().strip("/").lower() for x in raw_excl.split(",") if x.strip()}
+    else:
+        exclude_folders = {x.strip().strip("/").lower() for x in exclude_folders if x.strip()}
+
     all_dirs = set()
     paginator = r2().get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket, Prefix=base_prefix):
@@ -144,6 +150,8 @@ def find_r2_leaf_folders(bucket, base_prefix):
                 continue
             if not folder:
                 continue
+            if folder.split("/", 1)[0].lower() in exclude_folders:
+                continue
             parts = folder.split("/")
             for i in range(1, len(parts) + 1):
                 all_dirs.add("/".join(parts[:i]))
@@ -155,19 +163,45 @@ def find_r2_leaf_folders(bucket, base_prefix):
     return sorted(leaf_folders, key=natural_key)
 
 
+def find_next_number_in_folder(bucket, folder_prefix):
+    """Return max numbered .mp4 + 1 inside folder_prefix, or 1 if empty."""
+    max_num = 0
+    paginator = r2().get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=folder_prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith("/"):
+                continue
+            name = key.rsplit("/", 1)[-1]
+            stem, ext = os.path.splitext(name)
+            if ext.lower() == ".mp4" and stem.isdigit():
+                max_num = max(max_num, int(stem))
+    return max_num + 1
+
+
 def load_r2_plan():
-    """Load cached R2 destination/folders from R2_PLAN_JSON, or query R2 directly."""
+    """Load cached R2 destination/folders/start_num from R2_PLAN_JSON, or query R2 directly."""
     raw = os.environ.get("R2_PLAN_JSON", "").strip()
     if raw:
         data = json.loads(raw)
-        return data["bucket"], data["base_prefix"], data["leaf_folders"]
+        return (
+            data["bucket"],
+            data["base_prefix"],
+            data["leaf_folders"],
+            int(data.get("start_num", 1)),
+        )
 
     bucket, base_prefix = resolve_r2_destination()
+    target_folder = os.environ.get("R2_TARGET_FOLDER", "").strip("/")
+    if target_folder:
+        start_num = find_next_number_in_folder(bucket, f"{base_prefix}{target_folder}/")
+        return bucket, base_prefix, [target_folder], start_num
+
     leaf_folders = find_r2_leaf_folders(bucket, base_prefix)
     if not leaf_folders:
         location = f"{bucket}/{base_prefix}" if base_prefix else bucket
         sys.exit(f"No destination subfolders found in R2 at '{location}'")
-    return bucket, base_prefix, leaf_folders
+    return bucket, base_prefix, leaf_folders, 1
 
 
 def _item_name(item):
@@ -214,15 +248,15 @@ def plan_github(total_count, max_github_workers):
     if max_github_workers < 1:
         sys.exit("max-github-workers must be at least 1")
 
-    bucket, base_prefix, leaf_folders = load_r2_plan()
-    all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
+    bucket, base_prefix, leaf_folders, start_num = load_r2_plan()
+    all_names = [f"{i}.mp4" for i in range(start_num, start_num + total_count)]
     _, summary = build_distribution_plan(all_names, leaf_folders, base_prefix)
     print_distribution_summary(bucket, base_prefix, leaf_folders, summary)
 
     num_workers = min(max_github_workers, total_count)
     base, rem = divmod(total_count, num_workers)
     include = []
-    cur = 1
+    cur = start_num
     for w in range(num_workers):
         w_count = base + (1 if w < rem else 0)
         end = cur + w_count - 1
@@ -234,7 +268,11 @@ def plan_github(total_count, max_github_workers):
         })
         cur = end + 1
 
-    print(f"Planned {num_workers} parallel GitHub worker(s) for {total_count} video(s):", flush=True)
+    print(
+        f"Planned {num_workers} parallel GitHub worker(s) for {total_count} video(s) "
+        f"({start_num}.mp4 .. {start_num + total_count - 1}.mp4):",
+        flush=True,
+    )
     for entry in include:
         print(
             f"  Worker {entry['worker']:>2}: {entry['start']}.mp4 .. {entry['end']}.mp4 "
@@ -244,7 +282,12 @@ def plan_github(total_count, max_github_workers):
 
     matrix_json = json.dumps({"include": include}, separators=(",", ":"))
     dest_json = json.dumps(
-        {"bucket": bucket, "base_prefix": base_prefix, "leaf_folders": leaf_folders},
+        {
+            "bucket": bucket,
+            "base_prefix": base_prefix,
+            "leaf_folders": leaf_folders,
+            "start_num": start_num,
+        },
         separators=(",", ":"),
     )
     gh_out = os.environ.get("GITHUB_OUTPUT")
@@ -280,9 +323,9 @@ def upload_to_r2(workers=20, total_count=None, write_csv=True):
     if not local_files:
         sys.exit("No rendered .mp4 files found in Compo/")
 
-    bucket, base_prefix, leaf_folders = load_r2_plan()
+    bucket, base_prefix, leaf_folders, start_num = load_r2_plan()
     if total_count is not None:
-        all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
+        all_names = [f"{i}.mp4" for i in range(start_num, start_num + total_count)]
         all_uploads, summary = build_distribution_plan(all_names, leaf_folders, base_prefix)
         local_by_name = {p.name: p for p in local_files}
         uploads = [(local_by_name[name], key) for name, key in all_uploads if name in local_by_name]
@@ -326,17 +369,17 @@ def _list_existing_keys(bucket, base_prefix):
 
 
 def check_missing(total_count, missing_file):
-    """Find any missing video numbers from 1..total_count in R2 and write them to missing_file."""
+    """Find any missing video numbers from start_num..start_num+total_count-1 in R2."""
     if total_count < 1:
         sys.exit("COUNT must be at least 1")
 
-    bucket, base_prefix, leaf_folders = load_r2_plan()
-    all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
+    bucket, base_prefix, leaf_folders, start_num = load_r2_plan()
+    all_names = [f"{i}.mp4" for i in range(start_num, start_num + total_count)]
     expected_uploads, _ = build_distribution_plan(all_names, leaf_folders, base_prefix)
     existing_keys = _list_existing_keys(bucket, base_prefix)
 
     missing_nums = [
-        idx for idx, (_, key) in enumerate(expected_uploads, start=1)
+        num for num, (_, key) in zip(range(start_num, start_num + total_count), expected_uploads)
         if key not in existing_keys
     ]
     Path(missing_file).write_text(json.dumps(missing_nums), encoding="utf-8")
@@ -361,8 +404,8 @@ def finalize_csv(total_count):
     if total_count < 1:
         sys.exit("COUNT must be at least 1")
 
-    bucket, base_prefix, leaf_folders = load_r2_plan()
-    all_names = [f"{i}.mp4" for i in range(1, total_count + 1)]
+    bucket, base_prefix, leaf_folders, start_num = load_r2_plan()
+    all_names = [f"{i}.mp4" for i in range(start_num, start_num + total_count)]
     expected_uploads, summary = build_distribution_plan(all_names, leaf_folders, base_prefix)
     expected_keys = {key for _, key in expected_uploads}
     existing_keys = _list_existing_keys(bucket, base_prefix)
@@ -381,6 +424,9 @@ def upload_links_csv(bucket, base_prefix, summary):
     public_base = os.environ.get(
         "R2_PUBLIC_URL", "https://pub-738257d7040346709a59e9bfe650c89d.r2.dev"
     ).rstrip("/")
+    csv_prefix = os.environ.get("R2_CSV_PREFIX", "").strip("/")
+    if csv_prefix:
+        csv_prefix += "/"
     csv_name = os.environ.get("R2_CSV_NAME") or f"videos_{time.strftime('%Y%m%d-%H%M%S')}.csv"
     csv_path = Path("Compo") / csv_name
     csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -400,7 +446,7 @@ def upload_links_csv(bucket, base_prefix, summary):
                 writer.writerow([url, folder])
             wrote_group = True
 
-    csv_key = f"{base_prefix}{csv_name}"
+    csv_key = f"{base_prefix}{csv_prefix}{csv_name}"
     r2().upload_file(
         str(csv_path), bucket, csv_key,
         ExtraArgs={"ContentType": "text/csv; charset=utf-8"},
