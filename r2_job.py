@@ -427,7 +427,8 @@ def upload_links_csv(bucket, base_prefix, summary):
     csv_prefix = os.environ.get("R2_CSV_PREFIX", "").strip("/")
     if csv_prefix:
         csv_prefix += "/"
-    csv_name = os.environ.get("R2_CSV_NAME") or f"videos_{time.strftime('%Y%m%d-%H%M%S')}.csv"
+    csv_file_prefix = os.environ.get("R2_CSV_FILE_PREFIX", "videos_")
+    csv_name = os.environ.get("R2_CSV_NAME") or f"{csv_file_prefix}{time.strftime('%Y%m%d-%H%M%S')}.csv"
     csv_path = Path("Compo") / csv_name
     csv_path.parent.mkdir(parents=True, exist_ok=True)
 

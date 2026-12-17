@@ -7,6 +7,10 @@ on:
         description: "How many extra videos to generate"
         required: true
         default: "10"
+      workers:
+        description: "How many parallel workers to run (1-20)"
+        required: false
+        default: "20"
 
 jobs:
   plan:
@@ -24,18 +28,19 @@ jobs:
       - name: Install boto3
         run: pip install -r requirements.txt
 
-      - name: Plan Extra folder numbering and 20-worker distribution
+      - name: Plan Extra folder numbering and worker distribution
         id: build-plan
         env:
           PYTHONUNBUFFERED: "1"
           COUNT: ${{ inputs.count }}
+          MAX_WORKERS: ${{ inputs.workers }}
           R2_DEST_FOLDER: new-to-monitize
           R2_TARGET_FOLDER: Extra
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
-        run: python r2_job.py --plan-github --count "$COUNT" --max-github-workers 20
+        run: python r2_job.py --plan-github --count "$COUNT" --max-github-workers "${MAX_WORKERS:-20}"
 
   worker:
     needs: plan
@@ -148,7 +153,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
           COUNT: ${{ inputs.count }}
           R2_DEST_FOLDER: new-to-monitize
-          R2_CSV_PREFIX: Extra
+          R2_CSV_FILE_PREFIX: extra_videos_
           R2_PLAN_JSON: ${{ needs.plan.outputs.destination }}
           R2_PUBLIC_URL: https://pub-738257d7040346709a59e9bfe650c89d.r2.dev
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
