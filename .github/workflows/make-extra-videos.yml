@@ -154,6 +154,7 @@ jobs:
           COUNT: ${{ inputs.count }}
           R2_DEST_FOLDER: new-to-monitize
           R2_CSV_FILE_PREFIX: extra_videos_
+          R2_CSV_LINKS_ONLY: "true"
           R2_PLAN_JSON: ${{ needs.plan.outputs.destination }}
           R2_PUBLIC_URL: https://pub-738257d7040346709a59e9bfe650c89d.r2.dev
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

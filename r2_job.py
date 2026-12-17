@@ -429,12 +429,13 @@ def upload_links_csv(bucket, base_prefix, summary):
         csv_prefix += "/"
     csv_file_prefix = os.environ.get("R2_CSV_FILE_PREFIX", "videos_")
     csv_name = os.environ.get("R2_CSV_NAME") or f"{csv_file_prefix}{time.strftime('%Y%m%d-%H%M%S')}.csv"
+    links_only = os.environ.get("R2_CSV_LINKS_ONLY", "").strip().lower() in ("1", "true", "yes")
     csv_path = Path("Compo") / csv_name
     csv_path.parent.mkdir(parents=True, exist_ok=True)
 
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["Link", "Folder"])
+        writer.writerow(["Link"] if links_only else ["Link", "Folder"])
         wrote_group = False
         for folder, chunk in summary:
             if not chunk:
@@ -444,7 +445,7 @@ def upload_links_csv(bucket, base_prefix, summary):
             for item in chunk:
                 key = f"{base_prefix}{folder}/{_item_name(item)}"
                 url = f"{public_base}/{quote(key, safe='/')}"
-                writer.writerow([url, folder])
+                writer.writerow([url] if links_only else [url, folder])
             wrote_group = True
 
     csv_key = f"{base_prefix}{csv_prefix}{csv_name}"
